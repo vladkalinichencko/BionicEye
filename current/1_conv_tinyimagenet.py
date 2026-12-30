@@ -1,12 +1,22 @@
-# %%
-# %env CLEARML_WEB_HOST=https://app.clear.ml/
-# %env CLEARML_API_HOST=https://api.clear.ml
-# %env CLEARML_FILES_HOST=https://files.clear.ml
-# %env CLEARML_API_ACCESS_KEY=<REDACTED_CLEARML_KEY>
-# %env CLEARML_API_SECRET_KEY=<REDACTED_CLEARML_KEY>
-# %%
+# Load optional .env file from repo root without overriding existing env vars
 import os
 import sys
+
+
+def _load_dotenv(path: str = None) -> None:
+    env_path = path or os.path.join(os.path.dirname(__file__), '..', '.env')
+    if not os.path.isfile(env_path):
+        return
+    with open(env_path, encoding='utf-8') as f:
+        for raw_line in f:
+            line = raw_line.strip()
+            if not line or line.startswith('#') or '=' not in line:
+                continue
+            key, val = line.split('=', 1)
+            os.environ.setdefault(key.strip(), val.strip().strip('"').strip("'"))
+
+
+_load_dotenv()
 import numpy as np
 import torch
 import torch.nn as nn
@@ -275,7 +285,7 @@ def get_dataset(split):
         n_samples = len(dataset)
 
         for sample in dataset:
-            img = sample['image']
+            img = sample['image'].convert('RGB')
 
             img = transforms.ToTensor()(img)
             mean += img.mean(dim=(1, 2))
@@ -328,7 +338,7 @@ def _build_cosine_warmup(optimizer, total_steps: int, warmup_ratio: float = 0.1,
     return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lr_lambda)
 
 
-def train(model, train_loader, val_loader, optimizer, criterion, logger=None, checkpoint_path: str = None):
+def train(model, train_loader, val_loader, optimizer, criterion, logger=None, checkpoint_path: str = None, monitor=None, metrics_out: dict = None):
     def validate(model, loader, criterion):
         model.eval()
         total_loss = 0
@@ -356,6 +366,8 @@ def train(model, train_loader, val_loader, optimizer, criterion, logger=None, ch
 
     model.to(DEVICE)
     best_val = 0.0
+    last_val_loss = None
+    last_val_acc = None
     global_step = 0
 
     total_steps = EPOCHS * max(1, len(train_loader))
@@ -375,7 +387,7 @@ def train(model, train_loader, val_loader, optimizer, criterion, logger=None, ch
             loss = criterion(logits, y)
             loss.backward()
             # optional: gradient clipping for stability
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            total_grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             optimizer.step()
             scheduler.step()
             
@@ -408,6 +420,8 @@ def train(model, train_loader, val_loader, optimizer, criterion, logger=None, ch
 
             if global_step % VAL_INTERVAL == 0:
                 val_loss, val_acc = validate(model, val_loader, criterion)
+                last_val_loss = float(val_loss)
+                last_val_acc = float(val_acc)
                 if logger:
                     logger.report_scalar("val_loss", "step", value=val_loss, iteration=global_step)
                     logger.report_scalar("val_acc", "step", value=val_acc, iteration=global_step)
@@ -419,6 +433,10 @@ def train(model, train_loader, val_loader, optimizer, criterion, logger=None, ch
                     best_val = val_acc
                     if checkpoint_path:
                         save_checkpoint(model, checkpoint_path, extra={"best_val_acc": best_val, "global_step": global_step})
+
+    if metrics_out is not None:
+        metrics_out['last_val_loss'] = last_val_loss
+        metrics_out['last_val_acc'] = last_val_acc
 
     return best_val
 
@@ -439,11 +457,9 @@ def objective(trial: optuna.trial.Trial) -> float:
         'learning_rate': trial.suggest_float('learning_rate', 3e-4, 5e-3, log=True),
         'weight_decay': trial.suggest_categorical('weight_decay', [0.0, 1e-5, 1e-4, 3e-4]),
         'dropout': trial.suggest_float('dropout', 0.1, 0.5, step=0.1),
-        'conv_depth': trial.suggest_int('conv_depth', 2, 5),
         'head_depth': trial.suggest_int('head_depth', 1, 3),
         'use_autoaugment': trial.suggest_categorical('use_autoaugment', [True, False]),
         'label_smoothing': 0.1,
-        'residual': trial.suggest_categorical('residual', [True, False]),
     }
 
     global HPARAMS, BATCH_SIZE, LEARNING_RATE, WEIGHT_DECAY, DROPOUT_P
@@ -464,14 +480,19 @@ def objective(trial: optuna.trial.Trial) -> float:
     val_loader = DataLoader(val_data, batch_size=BATCH_SIZE, shuffle=False,
                             num_workers=4, pin_memory=(DEVICE.type=='cuda'))
 
-    enc = encoder(HPARAMS['encoder'], conv_depth=HPARAMS['conv_depth'], residual=HPARAMS['residual'])
+    enc = encoder(HPARAMS['encoder'])
     clf = classifier_head(head_depth=HPARAMS['head_depth'])
     model = nn.Sequential(enc, clf).to(DEVICE)
 
     optimizer = torch.optim.Adam(model.parameters(), lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY)
     criterion = nn.CrossEntropyLoss(label_smoothing=HPARAMS['label_smoothing'])
 
-    best = train(model, train_loader, val_loader, optimizer, criterion, trial_logger)
+    trial_metrics = {}
+    best = train(model, train_loader, val_loader, optimizer, criterion, trial_logger, metrics_out=trial_metrics)
+    if trial_metrics.get('last_val_loss') is not None:
+        trial.set_user_attr('last_val_loss', trial_metrics['last_val_loss'])
+    if trial_metrics.get('last_val_acc') is not None:
+        trial.set_user_attr('last_val_acc', trial_metrics['last_val_acc'])
 
     del model, enc, clf, optimizer, criterion
     del train_loader, val_loader, train_data, val_data

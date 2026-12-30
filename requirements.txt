@@ -5,6 +5,7 @@ imageio
 einops
 matplotlib
 scikit-learn
+gym
 gymnasium
 Pillow
 tqdm
@@ -12,3 +13,7 @@ opencv-python
 datasets
 clearml
 plotly
+optuna
+pandas
+wandb
+

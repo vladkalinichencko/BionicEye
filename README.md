@@ -19,7 +19,7 @@ source venv/bin/activate
 pip install -r requirements.txt
 
 # 3. Start training
-python current_main_script.py
+python current/1_conv_tinyimagenet.py
 ```
 
 ### 2. Remote Server (SC-09)
@@ -71,7 +71,7 @@ If the server is free and all dependencies are installed, start training interac
 
 ```bash
 # Connect to server and start training directly
-ssh -t <user>@<server> "cd ~/BionicEye && source venv/bin/activate && python current_main_script.py"
+ssh -t <user>@<server> "cd ~/BionicEye && source venv/bin/activate && python current/1_conv_tinyimagenet.py"
 ```
 
 **Alternative: Use screen for long-running sessions**
@@ -88,7 +88,7 @@ screen -S training
 # Inside screen: activate environment and start training
 cd ~/BionicEye
 source venv/bin/activate
-python current_main_script.py
+python current/1_conv_tinyimagenet.py
 
 # To detach from screen (training continues): Ctrl+A, then D
 # To reattach later: screen -r training

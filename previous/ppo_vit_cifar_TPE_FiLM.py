@@ -14,8 +14,6 @@ from functools import lru_cache
 from einops import rearrange
 import wandb
 
-wandb.login(anonymous="must")
-
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s: %(message)s")
 logger = logging.getLogger(__name__)
@@ -66,7 +64,6 @@ sweep_config = {
         'move_penalty':  {'min': 0.0,   'max': 1.0},
     }
 }
-sweep_id = wandb.sweep(sweep_config, project="cifar_active_sweep")
 
 @dataclass
 class DatasetSplit:
@@ -514,4 +511,5 @@ if __name__ == '__main__':
     for e in envs.envs:
         e.model = agent
 
+    sweep_id = wandb.sweep(sweep_config, project="cifar_active_sweep")
     wandb.agent(sweep_id, function=lambda: train_ppo(agent), count=20)

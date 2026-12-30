@@ -287,20 +287,29 @@ class ViT(nn.Module):
             nn.Linear(4*d_model, 3*p_size*p_size)
         )
 
-    def forward(self, x: torch.Tensor, cx: torch.Tensor, cy: torch.Tensor, sz: torch.Tensor):
+    def forward(self, x: torch.Tensor, cx: torch.Tensor, cy: torch.Tensor, sz: torch.Tensor, pad_mask: torch.Tensor = None):
         B = x.shape[0]
         # Определяем, история это или один патч по размерности x
         if len(x.shape) == 4:  # (B, C, H, W) - один патч
             tokens = self.patch_emb(x, cx, cy, sz)  # (B, n_patches, d_model)
+            src_key_padding_mask = None
         elif len(x.shape) == 5:  # (B, T, C, H, W) - история
             tokens = self.memory_transformer(x, cx, cy, sz)  # (B, T*n_patches, d_model)
+            if pad_mask is not None:
+                if pad_mask.size(1) != tokens.size(1):
+                    repeat = tokens.size(1) // pad_mask.size(1)
+                    pad_mask = pad_mask.repeat_interleave(repeat, dim=1)
+                cls_mask = torch.zeros((B, 1), dtype=torch.bool, device=pad_mask.device)
+                src_key_padding_mask = torch.cat([cls_mask, pad_mask], dim=1)
+            else:
+                src_key_padding_mask = None
         else:
             raise ValueError(f"Unexpected input shape: {x.shape}")
         
         cls_tokens = self.cls_token.expand(B, -1, -1)
         tokens = torch.cat((cls_tokens, tokens), dim=1)
             
-        out = self.transformer(tokens)
+        out = self.transformer(tokens, src_key_padding_mask=src_key_padding_mask)
         cls = out[:, 0]  # Первый токен (CLS)
         # Clamp logits to avoid extreme values that may overflow after sigmoid
         decision_logit = torch.clamp(self.decision_head(cls).squeeze(-1), -10.0, 10.0)  # (B,)
@@ -600,7 +609,7 @@ class CIFAREnv(gymnasium.Env):
                 np.array(self.cy_history, dtype=np.float32),
                 np.array(self.sz_history, dtype=np.float32))
 
-def get_batch_history(envs):
+def get_batch_history(envs, return_mask: bool = False):
     # Вернёт батч истории для всех envs: (B, T, ...)
     obs_list, cx_list, cy_list, sz_list = [], [], [], []
     for env in envs.envs:
@@ -610,7 +619,8 @@ def get_batch_history(envs):
         cy_list.append(cy)
         sz_list.append(sz)
     # Привести к одинаковой длине (padding, если нужно)
-    max_T = max(len(o) for o in obs_list)
+    lengths = np.array([len(o) for o in obs_list], dtype=np.int64)
+    max_T = int(lengths.max())
     def pad(arr, shape, value=0):
         out = np.full(shape, value, dtype=arr.dtype)
         out[:len(arr)] = arr
@@ -619,7 +629,19 @@ def get_batch_history(envs):
     cx_batch = np.stack([pad(c, (max_T,)) for c in cx_list], axis=0)
     cy_batch = np.stack([pad(c, (max_T,)) for c in cy_list], axis=0)
     sz_batch = np.stack([pad(s, (max_T,)) for s in sz_list], axis=0)
+    if return_mask:
+        pad_mask = np.arange(max_T)[None, :] >= lengths[:, None]
+        return obs_batch, cx_batch, cy_batch, sz_batch, pad_mask, lengths
     return obs_batch, cx_batch, cy_batch, sz_batch
+
+
+def _pad_seq_tensor(t: torch.Tensor, target_T: int, pad_value=0) -> torch.Tensor:
+    pad_len = target_T - t.size(1)
+    if pad_len <= 0:
+        return t
+    pad_shape = (t.size(0), pad_len) + t.shape[2:]
+    pad_tensor = torch.full(pad_shape, pad_value, dtype=t.dtype, device=t.device)
+    return torch.cat([t, pad_tensor], dim=1)
 
 def evaluate_on_test_set(agent, n_episodes=100, verbose=False):
     """Evaluate agent on test set without training.
@@ -649,13 +671,14 @@ def evaluate_on_test_set(agent, n_episodes=100, verbose=False):
     while episodes_done < n_episodes and steps_taken < max_steps:
         steps_taken += 1
         # --- Получаем всю историю для каждого env ---
-        obs_hist, cx_hist, cy_hist, sz_hist = get_batch_history(test_envs)
+        obs_hist, cx_hist, cy_hist, sz_hist, pad_mask_np, _ = get_batch_history(test_envs, return_mask=True)
         obs_hist = torch.tensor(obs_hist, device=device, dtype=torch.float32)
         cx_hist = torch.tensor(cx_hist, device=device, dtype=torch.float32)
         cy_hist = torch.tensor(cy_hist, device=device, dtype=torch.float32)
         sz_hist = torch.tensor(sz_hist, device=device, dtype=torch.float32)
+        pad_mask = torch.tensor(pad_mask_np, device=device, dtype=torch.bool)
         with torch.no_grad():
-            params = agent(obs_hist, cx_hist, cy_hist, sz_hist)
+            params = agent(obs_hist, cx_hist, cy_hist, sz_hist, pad_mask=pad_mask)
             dist = HybridActionDist(params)
             act_dict = dist.sample()
         
@@ -826,7 +849,7 @@ def train_ppo(agent):
         lr=cfg.lr,
         weight_decay=CFG.get('weight_decay', 1e-4)
     )
-    buf = {k: [] for k in ['obs', 'cx', 'cy', 'sz', 'act', 'logp', 'val', 'rew', 'done']} # Добавляем координаты
+    buf = {k: [] for k in ['obs', 'cx', 'cy', 'sz', 'mask', 'len', 'act', 'logp', 'val', 'rew', 'done']} # Полная история + маска паддинга
     step_count, ep_count = 0, 0
     ep_rewards, ep_lengths = [], []
     cur_rewards = np.zeros(CFG['n_envs'], dtype=float)
@@ -845,13 +868,15 @@ def train_ppo(agent):
         #rollout
         for _ in range(cfg.rollout_length):
             # --- Получаем всю историю для каждого env ---
-            obs_hist, cx_hist, cy_hist, sz_hist = get_batch_history(envs)
+            obs_hist, cx_hist, cy_hist, sz_hist, pad_mask_np, lengths_np = get_batch_history(envs, return_mask=True)
             obs_hist = torch.tensor(obs_hist, device=device, dtype=torch.float32)  # (B, T, C, H, W)
             cx_hist = torch.tensor(cx_hist, device=device, dtype=torch.float32)    # (B, T)
             cy_hist = torch.tensor(cy_hist, device=device, dtype=torch.float32)    # (B, T)
             sz_hist = torch.tensor(sz_hist, device=device, dtype=torch.float32)    # (B, T)
+            pad_mask = torch.tensor(pad_mask_np, device=device, dtype=torch.bool)  # (B, T)
+            lengths = torch.tensor(lengths_np, device=device, dtype=torch.long)    # (B,)
             with torch.no_grad():
-                params = agent(obs_hist, cx_hist, cy_hist, sz_hist)
+                params = agent(obs_hist, cx_hist, cy_hist, sz_hist, pad_mask=pad_mask)
                 dist = HybridActionDist(params)
                 act_dict = dist.sample()
                 lp = dist.log_prob(act_dict)
@@ -889,11 +914,13 @@ def train_ppo(agent):
             ], dim=-1)
             buf['act'].append(packed_actions)
 
-            buf['obs'].append(obs_batch)
-            # Сохраняем координаты последних патчей
-            buf['cx'].append(cx_hist[:, -1])  # (B,)
-            buf['cy'].append(cy_hist[:, -1])  # (B,)
-            buf['sz'].append(sz_hist[:, -1])  # (B,)
+            # Сохраняем ту же историю патчей и маску, что использовались в rollout
+            buf['obs'].append(obs_hist)
+            buf['cx'].append(cx_hist)
+            buf['cy'].append(cy_hist)
+            buf['sz'].append(sz_hist)
+            buf['mask'].append(pad_mask)
+            buf['len'].append(lengths)
             buf['logp'].append(lp)
             buf['val'].append(vals)
             buf['rew'].append(total_rewards)
@@ -968,21 +995,25 @@ def train_ppo(agent):
 
 
         with torch.no_grad():
-            obs_hist, cx_hist, cy_hist, sz_hist = get_batch_history(envs)
+            obs_hist, cx_hist, cy_hist, sz_hist, pad_mask_np, _ = get_batch_history(envs, return_mask=True)
             obs_hist = torch.tensor(obs_hist, device=device, dtype=torch.float32)
             cx_hist = torch.tensor(cx_hist, device=device, dtype=torch.float32)
             cy_hist = torch.tensor(cy_hist, device=device, dtype=torch.float32)
             sz_hist = torch.tensor(sz_hist, device=device, dtype=torch.float32)
-            last_val = agent(obs_hist, cx_hist, cy_hist, sz_hist)['value']
+            pad_mask = torch.tensor(pad_mask_np, device=device, dtype=torch.bool)
+            last_val = agent(obs_hist, cx_hist, cy_hist, sz_hist, pad_mask=pad_mask)['value']
         
         buf['val'].append(last_val)
 
         advs, rets = compute_gae(torch.stack(buf['rew']), torch.stack(buf['val']), torch.stack(buf['done']), cfg.gamma, cfg.gae_lambda)
         
-        obs_f   = torch.cat(buf['obs']).view(-1, *buf['obs'][0].shape[1:])
-        cx_f    = torch.cat(buf['cx']).view(-1)
-        cy_f    = torch.cat(buf['cy']).view(-1)
-        sz_f    = torch.cat(buf['sz']).view(-1)
+        max_T = max(t.size(1) for t in buf['obs'])
+        obs_f   = torch.cat([_pad_seq_tensor(t, max_T, 0.0) for t in buf['obs']], dim=0)
+        cx_f    = torch.cat([_pad_seq_tensor(t, max_T, 0.0) for t in buf['cx']], dim=0)
+        cy_f    = torch.cat([_pad_seq_tensor(t, max_T, 0.0) for t in buf['cy']], dim=0)
+        sz_f    = torch.cat([_pad_seq_tensor(t, max_T, 0.0) for t in buf['sz']], dim=0)
+        mask_f  = torch.cat([_pad_seq_tensor(t, max_T, True) for t in buf['mask']], dim=0)
+        len_f   = torch.cat(buf['len'], dim=0)
         act_f   = torch.cat(buf['act']).view(-1, buf['act'][0].shape[-1])
         lp_f    = torch.cat(buf['logp']).view(-1)
         advs_f  = advs.view(-1)
@@ -1003,6 +1034,8 @@ def train_ppo(agent):
                 b_cx = cx_f[idx]
                 b_cy = cy_f[idx]
                 b_sz = sz_f[idx]
+                b_mask = mask_f[idx]
+                b_len = len_f[idx]
                 b_packed = act_f[idx]
                 
                 b_decision = b_packed[:,0].long()
@@ -1015,10 +1048,8 @@ def train_ppo(agent):
                 b_ret = rets_f[idx]
                 b_adv = advs_f[idx]
 
-                # Передаём отдельные патчи с реальными координатами в agent
-                # b_obs имеет форму (batch_size, C, H, W)
-                # b_cx, b_cy, b_sz имеют форму (batch_size,) - реальные координаты
-                params_b = agent(b_obs, b_cx, b_cy, b_sz)
+                # Передаём ту же историю патчей и маску паддинга, что и в rollout
+                params_b = agent(b_obs, b_cx, b_cy, b_sz, pad_mask=b_mask)
                 dist_b   = HybridActionDist(params_b)
                 new_lp   = dist_b.log_prob(b_act_dict)
                 ent_decision, ent_classification = dist_b.entropy()
@@ -1032,7 +1063,9 @@ def train_ppo(agent):
                 vl = F.mse_loss(params_b['value'], b_ret)
                 
                 recon_flat = params_b['recon']
-                true_flat  = b_obs.view(b_obs.size(0), -1)
+                last_idx = (b_len - 1).clamp(min=0, max=b_obs.size(1) - 1)
+                last_obs = b_obs[torch.arange(b_obs.size(0), device=b_obs.device), last_idx]
+                true_flat  = last_obs.reshape(last_obs.size(0), -1)
                 r_loss = F.mse_loss(recon_flat, true_flat)
 
                 opt.zero_grad()
@@ -1086,7 +1119,7 @@ def train_ppo(agent):
 
         # Вычисляем реальные значения энтропии для логирования
         with torch.no_grad():
-            sample_params = agent(obs_f[:32], cx_f[:32], cy_f[:32], sz_f[:32])  # небольшой sample
+            sample_params = agent(obs_f[:32], cx_f[:32], cy_f[:32], sz_f[:32], pad_mask=mask_f[:32])  # небольшой sample
             sample_dist = HybridActionDist(sample_params)
             ent_decision_val, ent_classification_val = sample_dist.entropy()
             
